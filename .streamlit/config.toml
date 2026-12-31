@@ -1,6 +1,5 @@
 [server]
-address = "localhost"
-port = 8502
+# Do not set port or address here: hosts such as Streamlit Cloud expect the default port 8501.
 headless = true
 
 [browser]

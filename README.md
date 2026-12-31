@@ -71,10 +71,10 @@ python -m venv .venv
 3. Run the Streamlit dashboard:
 
 ```powershell
-.\.venv\Scripts\python.exe -m streamlit run streamlit_app.py
+.\.venv\Scripts\python.exe -m streamlit run streamlit_app.py --server.address localhost --server.port 8501
 ```
 
-Then open http://localhost:8502.
+Then open http://localhost:8501. If that port is busy, change `--server.port`.
 
 4. Run the tests (optional):
 
