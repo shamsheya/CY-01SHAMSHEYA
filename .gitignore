@@ -1,0 +1,26 @@
+# Environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets
+.env
+.env.*
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Real logs and generated output (sample_logs.csv and detected_incidents.csv are synthetic samples)
+*.log
+logs/
+uploads/
+/knowledge_articles/
+LogIntel_Incident_Report*.pdf
+
+# OS / editor
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

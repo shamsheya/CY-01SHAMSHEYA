@@ -27,23 +27,16 @@ if "page" not in st.session_state:
 # Define available navigation pages
 nav_options = ["Home", "Run Analysis", "About"]
 
-# Determine which option is currently selected (keeps sidebar + button in sync)
-try:
-    current_index = nav_options.index(st.session_state.get("page", "Home"))
-except ValueError:
-    current_index = 0
-
 # Sidebar Navigation
 st.sidebar.title(" Navigation")
-selected = st.sidebar.radio("Go to", nav_options, index=current_index)
-st.session_state["page"] = selected
+# the widget is bound to st.session_state["page"], which keeps sidebar + button in sync
+st.sidebar.radio("Go to", nav_options, key="page")
 st.sidebar.markdown("---")
 st.sidebar.caption("LogIntel — Smart Threat Detection Dashboard")
 
-# Helper function to jump to another page and refresh
+# Button callback: jump to another page (runs before the page is redrawn)
 def go_to(page_name):
     st.session_state["page"] = page_name
-    st.experimental_rerun()
 
 # ---------------------------------------------------
 # HOME PAGE
@@ -52,7 +45,7 @@ def show_home():
     st.title(" LogIntel — Smart Threat Detection Dashboard")
     st.markdown("""
     ### Welcome to LogIntel
-    A **Security Operations Dashboard** esigned to analyze system and network logs,  
+    A **Security Operations Dashboard** designed to analyze system and network logs,  
         detect potential security incidents, and automatically generate knowledge base reports.
         
     *Built for learning, research, and portfolio demonstration — this tool showcases how ML and rule-based analysis can be combined to enhance visibility and response in modern security environments.*
@@ -74,8 +67,7 @@ def show_home():
         "or upload your own security logs for detection."
     )
     # on Home page: start button that navigates reliably
-    if st.button("Start Detection", use_container_width=True):
-        go_to("Run Analysis")
+    st.button("Start Detection", width="stretch", on_click=go_to, args=("Run Analysis",))
 
 # ---------------------------------------------------
 # ANALYSIS PAGE
@@ -95,12 +87,6 @@ def show_analysis():
     st.sidebar.markdown("---")
     st.sidebar.caption("Tip: Upload CSV or JSON logs with timestamp,user,source_ip,event")
 
-    # --- Handle sample regeneration ---
-    if recreate_sample:
-        st.info("Regenerating sample logs...")
-        generate_sample_logs(n=1500, out_csv=str(SAMPLE_LOGS_CSV))
-        st.success("Sample logs regenerated.")
-
     # --- File uploader ---
     uploaded_file = None
     if mode == "Upload Logs":
@@ -115,13 +101,17 @@ def show_analysis():
         tmpdir = tempfile.mkdtemp()
         tmp_path = Path(tmpdir) / "uploaded_logs.csv"
         try:
-            if uploaded.name.endswith(".csv"):
+            if uploaded.name.lower().endswith(".csv"):
                 df = pd.read_csv(uploaded)
             else:
                 df = pd.read_json(uploaded)
             expected_cols = {"timestamp", "user", "source_ip", "event"}
             if not expected_cols.issubset(df.columns):
-                st.warning(f"Uploaded file missing expected columns. Found: {list(df.columns)}")
+                st.error(
+                    f"Uploaded file is missing required columns: {sorted(expected_cols - set(df.columns))}. "
+                    f"Found: {list(df.columns)}"
+                )
+                return None
             df.to_csv(tmp_path, index=False)
         except Exception as e:
             st.error(f"Failed to parse uploaded file: {e}")
@@ -131,23 +121,26 @@ def show_analysis():
         kb_out_dir.mkdir(parents=True, exist_ok=True)
         try:
             inc_df = run_detection(
-                log_csv=str(tmp_path), out_incidents=str(out_inc), kb_dir=str(kb_out_dir)
+                log_csv=str(tmp_path), out_incidents=str(out_inc), kb_dir=str(kb_out_dir),
+                contamination=contamination,
             )
         except Exception as e:
             st.error(f"Detection pipeline error: {e}")
             return None
-        return {"inc_df": inc_df, "kb_dir": kb_out_dir, "tmpdir": tmpdir}
+        return {"inc_df": inc_df, "kb_dir": kb_out_dir, "tmpdir": tmpdir, "source": uploaded.name}
 
     # --- Helper: run on sample logs ---
     def run_on_sample():
-        if not SAMPLE_LOGS_CSV.exists():
+        # regenerate only when a run is requested, not on every widget interaction
+        if recreate_sample or not SAMPLE_LOGS_CSV.exists():
             generate_sample_logs(n=1500, out_csv=str(SAMPLE_LOGS_CSV))
         inc_df = run_detection(
             log_csv=str(SAMPLE_LOGS_CSV),
             out_incidents=str(INCIDENTS_CSV),
             kb_dir=str(KB_DIR),
+            contamination=contamination,
         )
-        return {"inc_df": inc_df, "kb_dir": KB_DIR, "tmpdir": None}
+        return {"inc_df": inc_df, "kb_dir": KB_DIR, "tmpdir": None, "source": "sample logs"}
 
     # --- Run detection ---
     context = None
@@ -166,20 +159,29 @@ def show_analysis():
                 if context:
                     st.success("Detection complete on uploaded logs.")
 
-    if context is None and INCIDENTS_CSV.exists():
+        # keep the results so filters and page changes do not discard them
+        st.session_state["context"] = context
+        if context and context["inc_df"].attrs.get("skipped_rows"):
+            st.warning(f"Skipped {context['inc_df'].attrs['skipped_rows']} row(s) with an invalid timestamp.")
+    else:
+        context = st.session_state.get("context")
+
+    if context is None and not run_btn and INCIDENTS_CSV.exists():
         try:
             inc_df = pd.read_csv(INCIDENTS_CSV, parse_dates=["timestamp"])
-            context = {"inc_df": inc_df, "kb_dir": KB_DIR, "tmpdir": None}
+            context = {"inc_df": inc_df, "kb_dir": KB_DIR, "tmpdir": None, "source": "last saved sample run"}
         except Exception:
             context = None
 
     # --- Display results ---
+    filtered = pd.DataFrame()
     if context and context["inc_df"] is not None:
         inc_df = context["inc_df"]
         if "timestamp" in inc_df.columns:
             inc_df["timestamp"] = pd.to_datetime(inc_df["timestamp"])
 
         st.subheader("Incidents Summary")
+        st.caption(f"Source: {context['source']}")
         col1, col2, col3, col4 = st.columns(4)
         col1.metric("Total Incidents", int(len(inc_df)))
         col2.metric("High Severity (≥8)", int((inc_df["severity_score"] >= 8).sum()))
@@ -199,6 +201,7 @@ def show_analysis():
             & (inc_df["type"].isin(selected_types))
             & (inc_df["user"].astype(str).isin(selected_users))
         ]
+        st.caption(f"Showing {len(filtered)} of {len(inc_df)} incidents")
         st.dataframe(
             filtered[
                 ["incident_id", "timestamp", "type", "user", "source_ip", "severity_score"]
@@ -209,9 +212,9 @@ def show_analysis():
         # Trend chart
         st.subheader("Incident Trend")
         if "timestamp" in inc_df.columns:
-            trend = inc_df.set_index("timestamp").resample("1H").size().reset_index(name="count")
+            trend = inc_df.set_index("timestamp").resample("1h").size().reset_index(name="count")
             fig = px.line(trend, x="timestamp", y="count", title="Incidents per Hour")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
         # Heatmap
         st.subheader("Risk Heatmap (Avg Severity by Type & User)")
@@ -226,18 +229,20 @@ def show_analysis():
                 y=pivot.index,
                 title="Avg Severity Heatmap",
             )
-            st.plotly_chart(fig2, use_container_width=True)
+            st.plotly_chart(fig2, width="stretch")
 
         # Knowledge Base
         st.subheader("Knowledge Base Articles")
         kb_dir = context["kb_dir"]
         kb_files = []
         if kb_dir and Path(kb_dir).exists():
-            kb_files = sorted(Path(kb_dir).glob("*.md"))
+            # only articles of the incidents shown; older runs may have left others behind
+            current_ids = set(inc_df["incident_id"])
+            kb_files = sorted(p for p in Path(kb_dir).glob("*.md") if p.stem in current_ids)
         if kb_files:
             selected = st.selectbox("Select KB article", [p.name for p in kb_files])
             if selected:
-                content = (Path(kb_dir) / selected).read_text()
+                content = (Path(kb_dir) / selected).read_text(encoding="utf-8")
                 st.markdown(f"### {selected}")
                 st.code(content, language="markdown")
         else:

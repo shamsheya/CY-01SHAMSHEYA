@@ -57,20 +57,30 @@ https://github.com/user-attachments/assets/57e144ce-6302-41d0-8ca2-556b0e25db50
 1. Clone the repository:
 
 ```bash
-git clone https://github.com/nxvyx/LogIntel.git
-cd LogIntel
+git clone https://github.com/shamsheya/CY-01SHAMSHEYA.git
+cd CY-01SHAMSHEYA
 ````
 
-2. Install dependencies:
+2. Create a virtual environment and install dependencies (tested on Windows with Python 3.14):
 
-```bash
-pip install -r requirements.txt
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 3. Run the Streamlit dashboard:
 
-```bash
-streamlit run streamlit_app.py
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run streamlit_app.py
+```
+
+Then open http://localhost:8502.
+
+4. Run the tests (optional):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
 ```
 
 ---
@@ -107,11 +117,18 @@ streamlit run streamlit_app.py
 ## 📂 Repository Structure
 
 ```
-LogIntel/
+CY-01SHAMSHEYA/
 ├── streamlit_app.py        # Main dashboard
 ├── ingest_and_detect.py    # Detection & ML logic
 ├── sample_logs.csv         # Sample log file
 ├── knowledge_articles/     # Generated KB markdown files
 ├── requirements.txt        # Python dependencies
+├── tests/                  # Detection and dashboard tests
 └── README.md               # Project documentation
 ```
+
+---
+
+## Credits
+
+Based on [LogIntel](https://github.com/nxvyx/LogIntel) by Navya Jain, used under the [MIT License](LICENSE).

@@ -1,9 +1,12 @@
+import ipaddress
 import os
 import random
 from datetime import datetime, timedelta
 import pandas as pd
 import numpy as np
 from sklearn.ensemble import IsolationForest
+
+RFC1918_NETWORKS = [ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')]
 
 def generate_sample_logs(n=1500, start_time=None, out_csv='sample_logs.csv'):
     """Generate synthetic sample logs and write to out_csv"""
@@ -44,10 +47,48 @@ def generate_sample_logs(n=1500, start_time=None, out_csv='sample_logs.csv'):
     return df
 
 def is_private_ip(ip):
-    """Simple RFC1918-like check"""
-    if not isinstance(ip, str):
+    """RFC1918 check (10/8, 172.16/12, 192.168/16)"""
+    try:
+        addr = ipaddress.IPv4Address(str(ip).strip())
+    except ValueError:
         return False
-    return ip.startswith('10.') or ip.startswith('172.') or ip.startswith('192.168')
+    return any(addr in net for net in RFC1918_NETWORKS)
+
+REQUIRED_COLUMNS = ('timestamp', 'user', 'source_ip', 'event')
+
+def load_logs(log_csv):
+    """Read a log CSV, normalize it and drop rows whose timestamp cannot be parsed"""
+    df = pd.read_csv(log_csv)
+    missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(f"Log file is missing required columns: {', '.join(missing)}")
+    if 'details' not in df.columns:
+        df['details'] = ''
+    # mixed formats/timezones are accepted; timezone-aware values are converted to UTC
+    df['timestamp'] = pd.to_datetime(
+        df['timestamp'].astype(str), errors='coerce', format='mixed', utc=True
+    ).dt.tz_localize(None)
+    bad = int(df['timestamp'].isna().sum())
+    if bad:
+        print(f"Skipped {bad} row(s) with an invalid timestamp")
+        df = df[df['timestamp'].notna()]
+    df['event'] = df['event'].astype(object).fillna('').astype(str)
+    df['details'] = df['details'].astype(object).fillna('').astype(str)
+    df = df.sort_values('timestamp').reset_index(drop=True)
+    df.attrs['skipped_rows'] = bad
+    return df
+
+def rolling_failed_count(df, key, window='30min'):
+    """Failed logins per `key` in the window ending at each row (df sorted by timestamp)"""
+    counts = np.zeros(len(df), dtype=int)
+    ts = df['timestamp'].to_numpy()
+    failed = df['is_failed_login'].to_numpy()
+    span = pd.Timedelta(window).to_timedelta64()
+    for pos in df.groupby(key).indices.values():
+        t = ts[pos]
+        total = np.concatenate(([0], np.cumsum(failed[pos])))
+        counts[pos] = total[np.searchsorted(t, t, side='right')] - total[np.searchsorted(t, t - span, side='left')]
+    return counts
 
 def detect_incident_type(event_text):
     """Map event+details text to an incident type and base severity"""
@@ -88,27 +129,17 @@ def run_detection(log_csv='sample_logs.csv', out_incidents='detected_incidents.c
     if not os.path.exists(log_csv):
         raise FileNotFoundError(f"{log_csv} not found")
 
-    df = pd.read_csv(log_csv, parse_dates=['timestamp'])
-    # normalize columns if needed: ensure lower-case event/details strings
-    df['event'] = df['event'].astype(str)
-    df['details'] = df['details'].astype(str)
-    df = df.sort_values('timestamp').reset_index(drop=True)
+    df = load_logs(log_csv)
+    skipped_rows = df.attrs.get('skipped_rows', 0)
 
     # basic feature flags
     df['is_failed_login'] = df['event'].str.contains('failed|invalid|brute_force', case=False, na=False).astype(int)
     df['is_priv_esc'] = df['event'].str.contains('privilege_escalation|privilege escalation|sudoers', case=False, na=False).astype(int)
     df['is_sap'] = df['event'].str.contains('sap', case=False, na=False).astype(int)
 
-    # rolling counts - naive O(n^2) approach acceptable for prototype (small logs)
-    df['user_failed_count_30m'] = 0
-    df['ip_failed_count_30m'] = 0
-    for idx, row in df.iterrows():
-        t = row['timestamp']
-        window_start = t - pd.Timedelta(minutes=30)
-        user_mask = (df['user'] == row['user']) & (df['timestamp'] >= window_start) & (df['timestamp'] <= t)
-        ip_mask = (df['source_ip'] == row['source_ip']) & (df['timestamp'] >= window_start) & (df['timestamp'] <= t)
-        df.at[idx, 'user_failed_count_30m'] = int(df.loc[user_mask, 'is_failed_login'].sum())
-        df.at[idx, 'ip_failed_count_30m'] = int(df.loc[ip_mask, 'is_failed_login'].sum())
+    # rolling 30-minute failed-login counts per user and per source IP
+    df['user_failed_count_30m'] = rolling_failed_count(df, 'user')
+    df['ip_failed_count_30m'] = rolling_failed_count(df, 'source_ip')
 
     # rule-based detection using detect_incident_type + extra heuristics
     incidents = []
@@ -195,16 +226,20 @@ def run_detection(log_csv='sample_logs.csv', out_incidents='detected_incidents.c
         inc_df = inc_df.sort_values('timestamp').reset_index(drop=True)
         deduped = []
         used = [False]*len(inc_df)
-        for i, r in inc_df.iterrows():
+        users = inc_df['user'].tolist()
+        types = inc_df['type'].tolist()
+        times = inc_df['timestamp'].tolist()
+        for i in range(len(inc_df)):
             if used[i]:
                 continue
             dup_group = [i]
             for j in range(i+1, len(inc_df)):
+                # sorted by timestamp, so nothing further can be within the window
+                if (times[j] - times[i]).total_seconds() > 300:
+                    break
                 if used[j]:
                     continue
-                if (inc_df.loc[i, 'user'] == inc_df.loc[j, 'user']
-                    and inc_df.loc[i, 'type'] == inc_df.loc[j, 'type']
-                    and abs((inc_df.loc[i,'timestamp'] - inc_df.loc[j,'timestamp']).total_seconds()) <= 300):
+                if users[i] == users[j] and types[i] == types[j]:
                     dup_group.append(j)
                     used[j] = True
             # select highest severity among group
@@ -259,7 +294,7 @@ Describe potential impact (unauthorised access, data exfiltration risk, service 
 
 """
         fname = os.path.join(kb_dir, f"{iid}.md")
-        with open(fname, 'w') as f:
+        with open(fname, 'w', encoding='utf-8') as f:
             f.write(content)
         return fname
 
@@ -271,6 +306,7 @@ Describe potential impact (unauthorised access, data exfiltration risk, service 
     inc_df.to_csv(out_incidents, index=False)
     print(f"Detected incidents saved -> {out_incidents}")
     print(f"Knowledge articles -> {kb_dir}")
+    inc_df.attrs['skipped_rows'] = skipped_rows
     return inc_df
 
 # If run directly, regenerate sample logs and run detection (demo)
